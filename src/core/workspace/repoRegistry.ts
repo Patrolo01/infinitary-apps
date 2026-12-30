@@ -12,6 +12,7 @@ import {
   unlinkSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { keptBatchBranchName } from "@shared/batchBranchName";
 import {
   type BatchAsks,
   type BatchRecord,
@@ -73,6 +74,7 @@ import type { AppDatabase } from "../storage/db";
 import { joinableProject, type ProjectRecord, ProjectStore } from "../storage/projectStore";
 import type { SettingsStore } from "../storage/settingsStore";
 import { prepared } from "../storage/statements";
+import { batchBranchNameRefusal, batchBranchRefusal } from "./batchBranchCheck";
 import { branchWhereProjectLives } from "./branchWhereProjectLives";
 import { cloneProject } from "./clone";
 import { writeFirstCommit } from "./firstCommit";
@@ -223,6 +225,7 @@ export class RepoRegistry {
   private readonly costLimits: CostLimitStore;
   private readonly accounts: RepoAccounts;
   private readonly arrivals = new FolderArrivals();
+  private taskBranches: (repoId: string) => readonly string[] = () => [];
   /** Who hears a project's Runs on change (`onRunsOn`). */
   private readonly runsOnListeners = new Set<(repo: RepoView) => void>();
   /** Who hears a project renamed or removed (`onNames`). */
@@ -393,6 +396,14 @@ export class RepoRegistry {
    */
   knowForgeAccounts(accounts: (host: string) => readonly string[]): void {
     this.accounts.know(accounts);
+  }
+
+  /**
+   * The branches of a project's tasks that are not closed, by its id: the task store, once it is
+   * open. A batch branch name clashes with none of them (`checkDetails`).
+   */
+  knowTaskBranches(branches: (repoId: string) => readonly string[]): void {
+    this.taskBranches = branches;
   }
 
   list(): RepoView[] {
@@ -938,6 +949,11 @@ export class RepoRegistry {
           this.db
             .prepare("UPDATE repos SET batch_gap_minutes = ? WHERE id = ?")
             .run(changes.batchGap, id);
+        if (changes.batchBranch !== undefined)
+          this.db
+            // i18n-exempt: SQL, never shown
+            .prepare("UPDATE repos SET batch_branch = ? WHERE id = ?")
+            .run(keptBatchBranchName(changes.batchBranch ?? "") ?? null, id);
         if (changes.contributorDisclosure !== undefined)
           this.db
             // i18n-exempt: SQL, never shown
@@ -1013,6 +1029,9 @@ export class RepoRegistry {
       );
     if (changes.workingBranch && !workingBranchSchema.safeParse(changes.workingBranch).success)
       throw new Error(m.settingsProjectsWorkingBranchInvalid());
+    const batchBranch = keptBatchBranchName(changes.batchBranch ?? "");
+    const nameRefused = batchBranch && batchBranchNameRefusal(batchBranch);
+    if (nameRefused) throw new Error(nameRefused);
     const accountRefused =
       changes.forgeAccount &&
       this.accounts.refusal(
@@ -1076,7 +1095,7 @@ export class RepoRegistry {
     return repo;
   }
 
-  /** Also check git for a new folder, address or working branch; failure never clears a saved address. */
+  /** Also check git for a new folder, address, working branch or batch branch name; failure never clears a saved address. */
   async checkDetails(id: string, changes: RepoPolicyPatch): Promise<void> {
     // Before checkConfigure, which judges the deliveries against the host the
     // new address lives on, and configure, which stamps it.
@@ -1109,6 +1128,12 @@ export class RepoRegistry {
     if (branch && branch !== repo.workingBranch?.trim()) {
       const found = await branchWhereProjectLives(path, branch);
       if (!found) throw new Error(m.projectsWorkingBranchMissing({ branch }));
+    }
+    const name = keptBatchBranchName(changes.batchBranch ?? "");
+    if (name && name !== repo.batchBranch) {
+      const taskBranches = this.taskBranches(id);
+      const refused = await batchBranchRefusal({ name, path, taskBranches, record: repo.batch });
+      if (refused) throw new Error(refused);
     }
     if (changes.mergeWay && changes.mergeWay !== repo.mergeWay) {
       if (!(await this.mergeWays(id))?.[changes.mergeWay])
@@ -1177,6 +1202,9 @@ export class RepoRegistry {
       !normalized.endedVersions?.length &&
       // A push under way is read back though its changes left the line meanwhile.
       !normalized.pushing &&
+      // A batch branch under the project's own name stays named until it is gone where the project
+      // lives: nothing else tells it from a teammate's.
+      !normalized.ownBranches?.length &&
       // The captain's pause holds with nothing in line, so the next approval waits too.
       !normalized.paused;
     const json = empty ? null : JSON.stringify(batchRecordSchema.parse(normalized));
