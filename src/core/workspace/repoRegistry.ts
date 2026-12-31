@@ -1140,10 +1140,7 @@ export class RepoRegistry {
     }
   }
 
-  /**
-   * The merges the project allows where it lives; null for a project whose
-   * host has none of its own to read.
-   */
+  /** The merges the project allows where it lives; null where the host has none to read. */
   async mergeWays(id: string): Promise<MergeWays | null> {
     const repo = this.get(id);
     if (!repo) throw new Error(`Unknown repo_id "${id}".`);
