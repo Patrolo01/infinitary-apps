@@ -4,6 +4,7 @@ import { createWriteStream } from "node:fs";
 import { appendFile, lstat, open, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { withoutSignIn } from "@shared/forge";
 import { refusalLine } from "@shared/gitRefusals";
 import { cutText } from "@shared/textCut";
 import { RENAMED_FROM_LIMIT, UNPUSHED_LIMIT, type Unpushed } from "@shared/workCopies";
@@ -11,14 +12,9 @@ import { operationRefs } from "../forge/gitEndpoint/appOperation";
 import { bundledGit, gitOperationKey, gitRouteParameters, hostEnv, hostPath } from "../hostEnv";
 import { processRoots } from "../placed/processRoots";
 import { atWorkPriority } from "../workPriority";
+import { dropHolds, holdingAwayCopies } from "./awayCopies";
 import { asCloneCommand, stageAll, withInnerStatus } from "./cloneCommands";
-import {
-  cloneAround,
-  cloneEnvironment,
-  ownGitDir,
-  refuseLinksWithin,
-  withoutSignIn,
-} from "./cloneSettings";
+import { cloneAround, cloneEnvironment, ownGitDir, refuseLinksWithin } from "./cloneSettings";
 import { fetchFailureKind } from "./fetchFailure";
 import { cleanUp, GitCleanups } from "./gitCleanup";
 import { fileHooksOff, HOOKS_OFF, searchPathHooksOff } from "./gitHooksOff";
@@ -50,28 +46,6 @@ export const APP_GIT_IDENTITY = [
  * falls back to the last fetched commit, and a batch's pass reads again.
  */
 export const REMOTE_TIMEOUT_MS = 30 * 1000;
-
-/** Nearest recorded version the head builds on, excluding the head itself. */
-export async function nearestAncestor(
-  repoDir: string,
-  head: string,
-  versions: readonly string[],
-): Promise<string | undefined> {
-  const contains = (ancestor: string, descendant: string) =>
-    git(repoDir, ["merge-base", "--is-ancestor", ancestor, descendant]).then(
-      () => true,
-      () => false,
-    );
-  let nearest: string | undefined;
-  for (const version of versions)
-    if (
-      version !== head &&
-      (await contains(version, head)) &&
-      (nearest === undefined || (await contains(nearest, version)))
-    )
-      nearest = version;
-  return nearest;
-}
 
 /**
  * Thin git runner for the work substrate. Always explicit about the repo via
@@ -138,7 +112,14 @@ export async function git(
     return withWorktreeFiles(
       repoDir,
       args[0] === "worktree" ? `worktree-${args[1]}` : "branch-delete",
-      () => runGit(repoDir, args, options),
+      async (common) => {
+        const run = () => runGit(repoDir, args, options);
+        if (args[0] !== "worktree") return run();
+        if (args[1] === "prune") return holdingAwayCopies(common, run);
+        // Git moves and removes no locked copy, and the pool deletes one it cannot move.
+        if (args[1] === "move" || args[1] === "remove") await dropHolds(common);
+        return run();
+      },
       options,
     );
   if (commandOf(args) !== "fetch") return runGit(repoDir, args, options);
@@ -212,8 +193,11 @@ const READS = new Set([
 const cleanups = new GitCleanups({
   clean: (gitFolder) =>
     cleanUp(gitFolder, {
-      run: (args) => runGit(gitFolder, args, { ownGroup: true }),
-      queued: (prune) => withWorktreeFiles(gitFolder, "cleanup-worktree-prune", prune),
+      run: (args, options) => runGit(gitFolder, args, { ...options, ownGroup: true }),
+      queued: (prune) =>
+        withWorktreeFiles(gitFolder, "cleanup-worktree-prune", (common) =>
+          holdingAwayCopies(common, prune),
+        ),
     }),
   onFailure: (gitFolder, caught, waitMs) =>
     console.warn(
@@ -278,7 +262,7 @@ const LONG_HOLD_MS = 5_000;
 export async function withWorktreeFiles<T>(
   repoDir: string,
   what: string,
-  run: () => Promise<T>,
+  run: (common: string) => Promise<T>,
   options: NonNullable<Parameters<typeof git>[2]> = {},
 ): Promise<T> {
   const common = await gitFolderOf(repoDir, options);
@@ -288,7 +272,7 @@ export async function withWorktreeFiles<T>(
     .then(async () => {
       const startedAt = performance.now();
       try {
-        return await run();
+        return await run(common);
       } finally {
         const heldMs = performance.now() - startedAt;
         if (heldMs >= LONG_HOLD_MS)
